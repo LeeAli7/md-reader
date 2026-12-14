@@ -29,6 +29,7 @@ import { ReaderTOC, Heading } from '../components/ReaderTOC';
 import { ContextPicker } from '../components/ContextPicker';
 import { contextItemsFromDoc, contextPrompt } from '../smd/contextItems';
 import { chatIdFor } from '../smd/ai';
+import { markInteractiveTouch, tappedInteractive } from '../smd/tapGuard';
 import { ReadingProgressBar } from '../components/ReadingProgressBar';
 import { Popover } from '../components/Popover';
 import { DocSkeleton } from '../components/Skeleton';
@@ -287,11 +288,11 @@ function PagesView({ uri, pages, mdStyle, rules, rt }: { uri: string; pages: str
       </ScrollView>
       {total > 1 && (
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 8, paddingVertical: 6, borderTopWidth: 1, borderTopColor: rt.text + '15', backgroundColor: rt.bg }}>
-          <Pressable onPress={() => go(Math.max(0, i - 1))} disabled={i === 0} style={btn(i === 0)}>
+          <Pressable onPressIn={markInteractiveTouch} onPress={() => go(Math.max(0, i - 1))} disabled={i === 0} style={btn(i === 0)}>
             <Ionicons name="chevron-back" size={24} color={rt.text} />
           </Pressable>
           <Text style={{ color: rt.text + '80', fontSize: 13 }}>Стр. {i + 1} / {total}</Text>
-          <Pressable onPress={() => go(Math.min(total - 1, i + 1))} disabled={i === total - 1} style={btn(i === total - 1)}>
+          <Pressable onPressIn={markInteractiveTouch} onPress={() => go(Math.min(total - 1, i + 1))} disabled={i === total - 1} style={btn(i === total - 1)}>
             <Ionicons name="chevron-forward" size={24} color={rt.text} />
           </Pressable>
         </View>
@@ -762,7 +763,7 @@ export default function ReaderScreen({ route, navigation }: Props) {
             originWhitelist={['*']}
             source={{ html: themeRichHtml(dd.richHtml, { bg: rt.bg, text: rt.text, border: rt.rule, fill: rt.fill, link: theme.accent, dark: rt.dark }) }}
             style={{ flex: 1, backgroundColor: rt.bg }}
-            injectedJavaScript={`(function(){var last=0,sy=0;window.addEventListener('scroll',function(){var h=document.documentElement.scrollHeight-window.innerHeight;if(h<=0)return;var f=window.scrollY/h;var n=Date.now();if(n-last>500){last=n;window.ReactNativeWebView.postMessage(JSON.stringify({t:'pos',f:f}));}},{passive:true});document.addEventListener('touchstart',function(e){sy=e.touches[0].clientY;},{passive:true});document.addEventListener('touchend',function(e){var dy=Math.abs((e.changedTouches[0]||{clientY:sy}).clientY-sy);if(dy<10){window.ReactNativeWebView.postMessage(JSON.stringify({t:'tap'}));}},{passive:true});})();true;`}
+            injectedJavaScript={`(function(){var last=0,sy=0;window.addEventListener('scroll',function(){var h=document.documentElement.scrollHeight-window.innerHeight;if(h<=0)return;var f=window.scrollY/h;var n=Date.now();if(n-last>500){last=n;window.ReactNativeWebView.postMessage(JSON.stringify({t:'pos',f:f}));}},{passive:true});document.addEventListener('touchstart',function(e){sy=e.touches[0].clientY;},{passive:true});document.addEventListener('touchend',function(e){var dy=Math.abs((e.changedTouches[0]||{clientY:sy}).clientY-sy);if(dy>=10)return;var el=e.target;while(el&&el.nodeType===1){var tn=(el.tagName||'').toLowerCase();if(tn==='a'||tn==='button'||tn==='input'||tn==='select'||tn==='textarea'||tn==='summary'||tn==='video'||(el.getAttribute&&(el.getAttribute('onclick')||el.getAttribute('role')==='button')))return;el=el.parentElement;}window.ReactNativeWebView.postMessage(JSON.stringify({t:'tap'}));},{passive:true});})();true;`}
             onMessage={(e) => {
               try {
                 const d = JSON.parse(e.nativeEvent.data);
@@ -788,6 +789,8 @@ export default function ReaderScreen({ route, navigation }: Props) {
           style={{ flex: 1 }}
           onTouchStart={(e) => { touchY.current = e.nativeEvent.pageY; }}
           onTouchEnd={(e) => {
+            // Тап по кнопке (стрелки страниц и т.п.) — не трогаем шапку.
+            if (tappedInteractive()) return;
             if (Math.abs(e.nativeEvent.pageY - touchY.current) < 10) setShowUI((v) => !v);
           }}
         >
@@ -800,6 +803,8 @@ export default function ReaderScreen({ route, navigation }: Props) {
         onTouchStart={(e) => { touchY.current = e.nativeEvent.pageY; }}
         onTouchEnd={(e) => {
           // Тап без скролла — вкл/выкл иммерсив, во всех форматах.
+          // Но тап по кнопке внутри материала — только её действие, без шапки.
+          if (tappedInteractive()) return;
           if (Math.abs(e.nativeEvent.pageY - touchY.current) < 10) setShowUI((v) => !v);
         }}
       >
@@ -809,6 +814,7 @@ export default function ReaderScreen({ route, navigation }: Props) {
               {dd.sheets.map((sh, i) => (
                 <Pressable
                   key={i}
+                  onPressIn={markInteractiveTouch}
                   onPress={() => {
                     dd.setSheetIdx(i);
                     try { listRefs.current[doc.uri]?.scrollToOffset({ offset: 0, animated: false }); } catch {}
@@ -872,6 +878,7 @@ export default function ReaderScreen({ route, navigation }: Props) {
         />
         {dd.kind === 'binary' && (
           <Pressable
+            onPressIn={markInteractiveTouch}
             onPress={() => {
               Haptics.selectionAsync().catch(() => {});
               exportFile(doc.uri, doc.title).catch(() => {});
@@ -908,8 +915,9 @@ export default function ReaderScreen({ route, navigation }: Props) {
 
   return (
     <View style={[s.container, { backgroundColor: rt.bg }]}>
+      {/* Шапка — оверлей поверх текста: показ/скрытие не сдвигает материал. */}
       {showUI && (
-        <>
+        <View style={s.topOverlay} pointerEvents="box-none">
           <View style={[s.topBar, { backgroundColor: rt.bg }]}>
             <Pressable onPress={() => navigation.goBack()} hitSlop={12} style={s.backBtn}>
               <Ionicons name="chevron-back" size={26} color={rt.text} />
@@ -928,7 +936,7 @@ export default function ReaderScreen({ route, navigation }: Props) {
             </Pressable>
           </View>
           <ReadingProgressBar animated={progressAnim} color={rt.link} />
-        </>
+        </View>
       )}
 
 
@@ -1275,6 +1283,10 @@ function styles(insets: any) {
       flexDirection: 'row', alignItems: 'center',
       minHeight: 52,
       paddingTop: insets.top + 2, paddingHorizontal: 10, paddingBottom: 4,
+    },
+    topOverlay: {
+      position: 'absolute', top: 0, left: 0, right: 0,
+      zIndex: 30, elevation: 12,
     },
     backBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', marginLeft: -6 },
     titleCol: { flex: 1, minWidth: 0, paddingHorizontal: 4, paddingRight: 6 },

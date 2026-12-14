@@ -145,7 +145,7 @@
       }
     ],
     "package": "com.helloworld",
-    "versionCode": 11
+    "versionCode": 12
   },
   "name": "Supreader",
   "slug": "supreader",
@@ -157,5 +157,5 @@
     "barStyle": "light-content",
     "enforceContrast": false
   },
-  "version": "1.4.6"
+  "version": "1.4.7"
 }

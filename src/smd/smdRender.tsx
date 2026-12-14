@@ -4,8 +4,9 @@
 
 import React, { useMemo, useState } from 'react';
 import {
-  View, Text, Pressable, StyleSheet, ScrollView, TextInput,
+  View, Text, StyleSheet, ScrollView, TextInput,
 } from 'react-native';
+import { Pressable } from './TapPressable';
 import { Ionicons } from '@expo/vector-icons';
 import Markdown from 'react-native-markdown-display';
 import { SmdTable } from './SmdTable';

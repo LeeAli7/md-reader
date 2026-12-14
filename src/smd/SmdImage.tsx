@@ -5,8 +5,9 @@
 
 import React, { useMemo, useState } from 'react';
 import {
-  View, Text, Image, Pressable, Modal, StyleSheet, useWindowDimensions, ActivityIndicator,
+  View, Text, Image, Modal, StyleSheet, useWindowDimensions, ActivityIndicator,
 } from 'react-native';
+import { Pressable } from './TapPressable';
 import { Ionicons } from '@expo/vector-icons';
 import { resolveAsset } from './media';
 
