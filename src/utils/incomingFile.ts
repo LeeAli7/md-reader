@@ -17,13 +17,16 @@ export interface IncomingCopy {
 /** content://file.jpg или file:///… → имя файла, без query-параметров. */
 export function nameFromIncomingUrl(url: string): string {
   const noQuery = url.split('?')[0].split('#')[0];
-  const last = noQuery.split('/').pop() ?? '';
-  let name = last;
+  const rawLast = noQuery.split('/').pop() ?? '';
+  let decoded = rawLast;
   try {
-    name = decodeURIComponent(last);
+    decoded = decodeURIComponent(rawLast);
   } catch {
     // оставляем как есть
   }
+  // SAF-провайдеры кодируют путь целиком: .../document/primary%3ADownload%2Ffile.md
+  // после декодирования это "primary:Download/file.md" — берём только имя файла.
+  let name = decoded.split('/').pop() ?? decoded;
   // # и % в пути ломают file://-URI на Android (fragment/escape) — заменяем, как и разделители.
   name = name.trim().replace(/[\\/:*?"<>|#%]/g, '_');
   if (!name || name === '.' || name === '..') return `shared-${Date.now()}`;
@@ -56,6 +59,9 @@ export async function copyIncomingToVault(url: string): Promise<IncomingCopy | n
     const inbox = await ensureInbox();
     const dest = await uniqueDest(inbox, nameFromIncomingUrl(url));
     await FileSystem.copyAsync({ from: url, to: dest });
+    // Убедиться, что файл реально появился на диске.
+    const info = await FileSystem.getInfoAsync(dest);
+    if (!info.exists) return null;
     return { uri: dest, name: dest.split('/').pop() ?? nameFromIncomingUrl(url) };
   } catch {
     return null;
@@ -75,13 +81,33 @@ function extractUrl(e: unknown): string | null {
  * Подписка на входящие файлы: холодный старт (getInitialURL) + горячие
  * intent'ы (событие 'url'). Возвращает отписку для useEffect.
  */
-export function initIncomingFileListener(onFile: (uri: string) => void): () => void {
+export function initIncomingFileListener(
+  onFile: (uri: string) => void,
+  onError?: (message: string) => void,
+): () => void {
   let alive = true;
+  let lastUrl = '';
+  let lastAt = 0;
   const handle = (raw: unknown) => {
     const url = extractUrl(raw);
     if (!url || !alive) return;
+    // Слушаем только файлы: кастомные схемы (com.helloworld://) — не файлы.
+    if (!/^(content|file):\/\//i.test(url)) return;
+    // Один и тот же intent может прийти и через getInitialURL, и через событие
+    // 'url' — не копируем файл дважды.
+    const now = Date.now();
+    if (url === lastUrl && now - lastAt < 1500) return;
+    lastUrl = url;
+    lastAt = now;
     copyIncomingToVault(url).then((copied) => {
-      if (copied && alive) onFile(copied.uri);
+      if (!alive) return;
+      if (copied) {
+        onFile(copied.uri);
+      } else {
+        onError?.(`Не удалось скопировать «${nameFromIncomingUrl(url)}» в хранилище. Проверьте, что файл доступен, и попробуйте ещё раз.`);
+      }
+    }).catch((e) => {
+      if (alive) onError?.(String((e as any)?.message ?? e));
     });
   };
   Linking.getInitialURL().then((url) => {

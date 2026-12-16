@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { Platform, View } from 'react-native';
+import { Alert, Platform, View } from 'react-native';
+import * as NavigationBar from 'expo-navigation-bar';
 import { NavigationContainer, type NavigationContainerRef, DefaultTheme } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -55,9 +56,21 @@ function ThemedStatusBar() {
   return <StatusBar style={theme.isDark ? 'light' : 'dark'} animated />;
 }
 
+// Системная панель навигации шла из светлой темы AppCompat (белая полоса внизу
+// в тёмной теме). Красим её в цвет фона приложения и подбираем цвет иконок.
+function ThemedNavBar() {
+  const { theme, isDark } = useTheme();
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    NavigationBar.setBackgroundColorAsync(theme.bg).catch(() => {});
+    NavigationBar.setButtonStyleAsync(isDark ? 'light' : 'dark').catch(() => {});
+  }, [theme.bg, isDark]);
+  return null;
+}
+
 // Навигация получает палитру приложения: иначе при переходах мелькал белый фон
 // и React Navigation рисовал свои цвета вместо наших.
-function Root({ navRef }: { navRef: React.MutableRefObject<NavigationContainerRef<any> | null> }) {
+function Root({ navRef, onReady }: { navRef: React.MutableRefObject<NavigationContainerRef<any> | null>; onReady: () => void }) {
   const { theme } = useTheme();
   const navTheme = {
     ...DefaultTheme,
@@ -72,7 +85,7 @@ function Root({ navRef }: { navRef: React.MutableRefObject<NavigationContainerRe
     },
   };
   return (
-    <NavigationContainer ref={navRef} theme={navTheme}>
+    <NavigationContainer ref={navRef} theme={navTheme} onReady={onReady}>
       <Stack.Navigator
         screenOptions={{
           headerShown: false,
@@ -96,15 +109,49 @@ function Root({ navRef }: { navRef: React.MutableRefObject<NavigationContainerRe
   );
 }
 
+function titleFromUri(uri: string): string {
+  const last = uri.split('/').pop() ?? '';
+  try {
+    return decodeURIComponent(last) || 'Файл';
+  } catch {
+    return last || 'Файл';
+  }
+}
+
 export default function App() {
   const [ready, setReady] = useState(false);
   const navRef = useRef<NavigationContainerRef<any>>(null);
+  // Файл, пришедший через «Открыть с помощью» на холодном старте, приходит
+  // раньше, чем смонтирован NavigationContainer (шрифты ещё грузятся).
+  // Раньше navigate в null молча терялся — файл скопирован, но не открыт.
+  const pendingOpen = useRef<string | null>(null);
+  const navReady = useRef(false);
+
+  const openReader = (uri: string) => {
+    const title = titleFromUri(uri);
+    if (navReady.current && navRef.current) {
+      navRef.current.navigate('Reader', { uri, title });
+    } else {
+      pendingOpen.current = uri;
+    }
+  };
+
+  const handleNavReady = () => {
+    navReady.current = true;
+    const uri = pendingOpen.current;
+    pendingOpen.current = null;
+    if (uri) {
+      setTimeout(() => {
+        navRef.current?.navigate('Reader', { uri, title: titleFromUri(uri) });
+      }, 0);
+    }
+  };
 
   useEffect(() => {
-    return initIncomingFileListener((uri) => {
-      const title = uri.split('/').pop() ?? 'Файл';
-      navRef.current?.navigate('Reader', { uri, title });
-    });
+    return initIncomingFileListener(
+      openReader,
+      (message) => Alert.alert('Не удалось открыть файл', message),
+    );
   }, []);
 
   useEffect(() => {
@@ -135,8 +182,9 @@ export default function App() {
     <SafeAreaProvider>
       <AppSettingsProvider>
         <ThemeProvider>
-          <Root navRef={navRef} />
+          <Root navRef={navRef} onReady={handleNavReady} />
           <ThemedStatusBar />
+          <ThemedNavBar />
           <UpdatePrompt />
         </ThemeProvider>
       </AppSettingsProvider>
