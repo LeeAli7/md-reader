@@ -24,7 +24,8 @@ export function nameFromIncomingUrl(url: string): string {
   } catch {
     // оставляем как есть
   }
-  name = name.trim().replace(/[\\/:*?"<>|]/g, '_');
+  // # и % в пути ломают file://-URI на Android (fragment/escape) — заменяем, как и разделители.
+  name = name.trim().replace(/[\\/:*?"<>|#%]/g, '_');
   if (!name || name === '.' || name === '..') return `shared-${Date.now()}`;
   // content-провайдеры иногда отдают голый id без расширения — не чиним, берём как есть.
   return name;

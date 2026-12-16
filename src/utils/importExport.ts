@@ -43,7 +43,8 @@ export async function importFiles(destDir?: string): Promise<ImportedFile[]> {
   const out: ImportedFile[] = [];
   const base = target.endsWith('/') ? target : target + '/';
   for (const asset of res.assets) {
-    const name = asset.name ?? ('import-' + Date.now());
+    // # и % в имени ломают file://-URI на Android — вычищаем вместе с разделителями.
+    const name = (asset.name ?? ('import-' + Date.now())).trim().replace(/[\\/:*?"<>|#%]/g, '') || ('import-' + Date.now());
     let dest = base + name;
     // de-dup: "name.md", "name (2).md", ...
     let n = 2;

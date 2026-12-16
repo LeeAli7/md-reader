@@ -186,17 +186,24 @@ export default function EditorScreen({ route, navigation }: Props) {
   };
 
   const doRename = async () => {
-    const clean = renameValue.trim().replace(/[\\/:*?"<>|]/g, '');
+    // # и % в пути ломают file://-URI на Android — вычищаем, как и разделители.
+    const clean = renameValue.trim().replace(/[\\/:*?"<>|#%]/g, '').replace(/\s+/g, ' ').trim();
     if (!clean) { setRenameOpen(false); return; }
     const dir = uri.slice(0, uri.lastIndexOf('/'));
     const ext = uri.slice(uri.lastIndexOf('.'));
-    const target = `${dir}/${clean}${ext}`;
+    const finalName = clean.toLowerCase().endsWith(ext.toLowerCase()) ? clean : `${clean}${ext}`;
+    const target = `${dir}/${finalName}`;
     if (target === uri) { setRenameOpen(false); return; }
     try {
+      const info = await FileSystem.getInfoAsync(target);
+      if (info.exists) {
+        Alert.alert('Имя занято', `«${finalName}» уже есть в этой папке.`);
+        return;
+      }
       await FileSystem.moveAsync({ from: uri, to: target });
       setUri(target);
-      setTitle(`${clean}${ext}`);
-      navigation.setParams?.({ uri: target, title: `${clean}${ext}` });
+      setTitle(finalName);
+      navigation.setParams?.({ uri: target, title: finalName });
       setRenameOpen(false);
     } catch (e: any) {
       Alert.alert('Не переименовалось', String(e?.message ?? e));

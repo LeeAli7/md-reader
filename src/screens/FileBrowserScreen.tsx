@@ -55,7 +55,7 @@ const TRASH_DIR = MD_READER_DIR + '.trash/';
 // и он не исчезает из «Недавних» мгновенно и безвозвратно.
 async function moveToTrash(uri: string): Promise<string> {
   await FileSystem.makeDirectoryAsync(TRASH_DIR, { intermediates: true });
-  const name = uri.replace(/\/$/, '').split('/').pop() || 'item';
+  const name = safeName(uri.replace(/\/$/, '').split('/').pop() || 'item') || 'item';
   const dest = await uniquePath(TRASH_DIR, name);
   await FileSystem.moveAsync({ from: uri, to: dest });
   return dest;
@@ -63,6 +63,16 @@ async function moveToTrash(uri: string): Promise<string> {
 
 
 // Свободное имя в папке: «Файл.md» → «Файл (1).md». Без перезаписи чужого файла.
+// Имена файлов и папок попадают в file://-URI простой склейкой строк, поэтому
+// символы #, % и ? ломают разбор пути на Android: # обрезает путь как fragment,
+// ? — как query, а одиночный % даёт «Invalid % sequence» и валит getInfoAsync.
+// Из-за одного такого имени раньше падало чтение всего каталога — «все файлы
+// пропали». Вычищаем их вместе с разделителями пути.
+const BAD_NAME_CHARS = /[\\/:*?"<>|#%]/g;
+
+function safeName(raw: string): string {
+  return raw.replace(BAD_NAME_CHARS, '').replace(/\s+/g, ' ').trim();
+}
 async function uniquePath(dir: string, name: string): Promise<string> {
   const dot = name.lastIndexOf('.');
   const stem = dot > 0 ? name.slice(0, dot) : name;
@@ -120,6 +130,9 @@ export default function FileBrowserScreen({ navigation }: Props) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
   const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadSeq = useRef(0);
+  const actionBusy = useRef(false);
   const [currentPath, setCurrentPath] = useState(MD_READER_DIR);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
@@ -179,27 +192,52 @@ export default function FileBrowserScreen({ navigation }: Props) {
   };
 
   const loadDir = useCallback(async (path: string) => {
+    const seq = ++loadSeq.current;
     try {
       const info = await FileSystem.getInfoAsync(path);
       if (!info.exists) {
-        await FileSystem.makeDirectoryAsync(path, { intermediates: true });
+        if (path === MD_READER_DIR) {
+          await FileSystem.makeDirectoryAsync(path, { intermediates: true });
+        } else {
+          // Текущая папка исчезла (переименована/удалена) — возвращаемся в корень,
+          // а не показываем пустой список.
+          if (seq === loadSeq.current) setCurrentPath(MD_READER_DIR);
+          return;
+        }
       }
       const items = await FileSystem.readDirectoryAsync(path);
       const result: FileEntry[] = [];
+      const bad: string[] = [];
       for (const name of items) {
-        const itemInfo = await FileSystem.getInfoAsync(path + name);
-        result.push({
-          name,
-          uri: path + name,
-          isDir: itemInfo.isDirectory ?? false,
-          modifiedAt: itemInfo.exists ? (itemInfo.modificationTime ?? 0) : 0,
-          size: itemInfo.exists ? itemInfo.size : undefined,
-        });
+        try {
+          const itemInfo = await FileSystem.getInfoAsync(path + name);
+          result.push({
+            name,
+            uri: path + name,
+            isDir: itemInfo.isDirectory ?? false,
+            modifiedAt: itemInfo.exists ? (itemInfo.modificationTime ?? 0) : 0,
+            size: itemInfo.exists ? itemInfo.size : undefined,
+          });
+        } catch (e) {
+          // Одно «битое» имя не должно обнулять весь список.
+          bad.push(name);
+        }
       }
+      if (seq !== loadSeq.current) return;
       setEntries(result);
       setCurrentPath(path);
+      setLoadError(
+        bad.length
+          ? `Не удалось прочитать: ${bad.slice(0, 3).map((n) => `«${n}»`).join(', ')}${bad.length > 3 ? ` и ещё ${bad.length - 3}` : ''}`
+          : null,
+      );
     } catch (e) {
+      // Раньше ошибка глоталась в console.warn, список оставался пустым и
+      // выглядело так, будто все файлы пропали. Теперь показываем её на экране.
       console.warn('loadDir error:', e);
+      if (seq !== loadSeq.current) return;
+      setEntries([]);
+      setLoadError(String((e as any)?.message ?? e));
     }
   }, []);
 
@@ -357,12 +395,37 @@ export default function FileBrowserScreen({ navigation }: Props) {
   };
 
   const createFolder = async () => {
-    if (!newFolderName.trim()) return;
-    const path = currentPath + newFolderName.trim() + '/';
-    await FileSystem.makeDirectoryAsync(path, { intermediates: true });
-    setShowNewFolder(false);
-    setNewFolderName('');
-    loadDir(currentPath);
+    if (actionBusy.current) return;
+    const raw = newFolderName.trim();
+    if (!raw) {
+      Alert.alert('Пустое имя', 'Введите название папки.');
+      return;
+    }
+    const clean = safeName(raw);
+    if (!clean || clean === '.' || clean === '..') {
+      Alert.alert('Недопустимое имя', 'В названии остались только служебные символы. Добавьте буквы или цифры.');
+      return;
+    }
+    const path = currentPath + clean + '/';
+    actionBusy.current = true;
+    try {
+      const info = await FileSystem.getInfoAsync(path);
+      if (info.exists) {
+        Alert.alert('Имя занято', `«${clean}» уже есть в этой папке.`);
+        return;
+      }
+      await FileSystem.makeDirectoryAsync(path, { intermediates: true });
+      const check = await FileSystem.getInfoAsync(path);
+      if (!check.exists) throw new Error('Папка не появилась на диске');
+      setShowNewFolder(false);
+      setNewFolderName('');
+      await loadDir(currentPath);
+    } catch (e) {
+      // Раньше ошибка молча уходила в необработанный reject — казалось, что кнопка не работает.
+      Alert.alert('Не удалось создать папку', `«${clean}»\n${String((e as any)?.message ?? e)}`);
+    } finally {
+      actionBusy.current = false;
+    }
   };
 
   // Импорт: можно выбрать несколько файлов сразу, имена не перезаписываются.
@@ -372,26 +435,45 @@ export default function FileBrowserScreen({ navigation }: Props) {
         copyToCacheDirectory: true,
         multiple: true,
       });
-      if (res.canceled || !res.assets?.length) return;
+      if (res.canceled) return;
+      if (!res.assets?.length) {
+        const err: any = res as any;
+        Alert.alert('Файл не выбран', String(err?.message || err?.code || 'Пикер не вернул файлы.'));
+        return;
+      }
       const total = res.assets.length;
       let done = 0;
+      let lastError = '';
+      let badNames: string[] = [];
       setImporting({ done, total });
       for (const file of res.assets) {
         try {
-          const dest = await uniquePath(currentPath, file.name);
+          const clean = safeName(file.name || '');
+          const dest = await uniquePath(currentPath, clean || `Файл-${Date.now()}.md`);
           await FileSystem.copyAsync({ from: file.uri, to: dest });
           done += 1;
           setImporting({ done, total });
         } catch (e) {
           console.warn('import item error:', e);
+          lastError = String((e as any)?.message ?? e);
+          badNames.push(file.name);
         }
       }
+      badNames = badNames.slice(0, 3);
       setImporting(null);
-      loadDir(currentPath);
-      if (done < total) Alert.alert('Импорт завершён не полностью', `Скопировано ${done} из ${total}.`);
+      await loadDir(currentPath);
+      if (done < total) {
+        Alert.alert(
+          'Импорт завершён не полностью',
+          `Скопировано ${done} из ${total}.` +
+            (badNames.length ? `\nНе удалось: ${badNames.map((n) => `«${n}»`).join(', ')}` : '') +
+            (lastError ? `\nОшибка: ${lastError}` : ''),
+        );
+      }
     } catch (e) {
       setImporting(null);
       console.warn('import error:', e);
+      Alert.alert('Не удалось импортировать', String((e as any)?.message ?? e));
     }
   };
 
@@ -420,7 +502,11 @@ export default function FileBrowserScreen({ navigation }: Props) {
 
   const renameEntry = async () => {
     if (!showRename || !renameName.trim()) return;
-    const clean = renameName.trim().replace(/[\/\\]/g, '-');
+    const clean = safeName(renameName.trim()).replace(/^\.+/, '');
+    if (!clean) {
+      Alert.alert('Недопустимое имя', 'В названии остались только служебные символы.');
+      return;
+    }
     const parentPath = showRename.uri.replace(/[^\/]+\/?$/, '');
     const newPath = parentPath + clean + (showRename.isDir ? '/' : '');
     if (newPath === showRename.uri) { setShowRename(null); return; }
@@ -441,18 +527,31 @@ export default function FileBrowserScreen({ navigation }: Props) {
   };
 
   const createNewFile = async () => {
-    const base = newFileName.trim().replace(/[\\/:*?"<>|]/g, '').replace(/\.(md|smd)$/i, '');
+    if (actionBusy.current) return;
+    const base = safeName(newFileName.trim()).replace(/\.(md|smd)$/i, '');
     const fileName = (base || 'Новый файл') + '.' + newFileExt;
-    const path = await uniquePath(currentPath, fileName);
-    const name = path.split('/').pop() || fileName;
-    const seed = newFileExt === 'md' ? `# ${name.replace(/\.md$/, '')}\n\n` : `## ${name.replace(/\.smd$/, '')}\n\n`;
-    await FileSystem.writeAsStringAsync(path, seed);
-    const entry = { name, uri: path, isDir: false, modifiedAt: Date.now() / 1000 };
-    await recordRecent(entry);
-    setShowNewFile(false);
-    setNewFileName('');
-    setNewFileExt('md');
-    loadDir(currentPath);
+    actionBusy.current = true;
+    let path = '';
+    let name = fileName;
+    try {
+      path = await uniquePath(currentPath, fileName);
+      name = path.split('/').pop() || fileName;
+      const seed = newFileExt === 'md' ? `# ${name.replace(/\.md$/, '')}\n\n` : `## ${name.replace(/\.smd$/, '')}\n\n`;
+      await FileSystem.writeAsStringAsync(path, seed);
+      const check = await FileSystem.getInfoAsync(path);
+      if (!check.exists) throw new Error('Файл не появился на диске');
+      const entry = { name, uri: path, isDir: false, modifiedAt: Date.now() / 1000 };
+      await recordRecent(entry);
+      setShowNewFile(false);
+      setNewFileName('');
+      setNewFileExt('md');
+      await loadDir(currentPath);
+    } catch (e) {
+      Alert.alert('Не удалось создать файл', `«${name}»\n${String((e as any)?.message ?? e)}`);
+      return;
+    } finally {
+      actionBusy.current = false;
+    }
     navigation.navigate('Editor', { uri: path, title: name });
   };
 
@@ -739,7 +838,19 @@ export default function FileBrowserScreen({ navigation }: Props) {
 
       {/* Content */}
       {tab === 'files' && (
-        visibleEntries.length === 0 ? (
+        loadError && visibleEntries.length === 0 ? (
+          <View style={[s.empty, { paddingTop: headH }]}>
+            <Ionicons name="alert-circle-outline" size={64} color={theme.border} />
+            <Text style={[s.emptyText, { color: theme.textSecondary }]}>Не удалось прочитать папку</Text>
+            <Text style={[s.emptyHint, { color: theme.textSecondary }]}>{loadError}</Text>
+            <Pressable
+              onPress={() => loadDir(currentPath)}
+              style={[s.modalBtn, { backgroundColor: theme.accent, marginTop: 16 }]}
+            >
+              <Text style={[s.modalBtnText, { color: theme.isDark ? '#000' : '#FFF' }]}>Повторить</Text>
+            </Pressable>
+          </View>
+        ) : visibleEntries.length === 0 ? (
           <View style={[s.empty, { paddingTop: headH }]}>
             <Ionicons name="folder-open-outline" size={64} color={theme.border} />
             <Text style={[s.emptyText, { color: theme.textSecondary }]}>Папка пуста</Text>
@@ -754,7 +865,14 @@ export default function FileBrowserScreen({ navigation }: Props) {
             data={visibleEntries}
             keyExtractor={(item) => item.uri}
             contentContainerStyle={[s.list, { paddingTop: headH + 2 }]}
-            ListHeaderComponent={headRow}
+            ListHeaderComponent={
+              loadError ? (
+                <>
+                  {headRow}
+                  <Text style={[s.loadWarn, { color: theme.textSecondary }]}>{loadError}</Text>
+                </>
+              ) : headRow
+            }
             renderItem={renderItem}
             keyboardShouldPersistTaps="handled"
           />
@@ -1343,6 +1461,7 @@ function styles(theme: any, insets: any) {
     empty: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12 },
     emptyText: { fontSize: 16 },
     emptyHint: { fontSize: 13, textAlign: 'center', paddingHorizontal: 40 },
+    loadWarn: { fontSize: 12, paddingHorizontal: 16, paddingVertical: 6 },
     modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' },
     modal: { borderRadius: 20, padding: 24, width: '80%', maxWidth: 320 },
     moveModal: { borderRadius: 20, padding: 20, width: '88%', maxWidth: 380, maxHeight: '80%' },
